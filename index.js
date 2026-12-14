@@ -37,27 +37,35 @@ function init() {
     setTimeout(() => tryInitUI(), 100);
   });
 
-  // 2) When Persona Management drawer is opened
+  // 2) When Persona Management drawer or SillyBunny Persona tab is opened
   document.addEventListener("click", (ev) => {
     const target = /** @type {HTMLElement|null} */ (
       ev.target instanceof HTMLElement ? ev.target : null
     );
     if (!target) return;
 
-    // IMPORTANT: only react to drawer header clicks.
+    // IMPORTANT: only react to drawer/tab toggle clicks.
     // If we re-init on clicks inside the panel, we will re-render and steal focus from inputs.
-    if (target.closest("#persona-management-button .drawer-toggle")) {
+    if (
+      target.closest(
+        "#persona-management-button .drawer-toggle, #sb_character_tab_persona"
+      )
+    ) {
       setTimeout(() => tryInitUI(), 50);
     }
   });
 
-  // 3) Chat changes may auto-switch persona; refresh our UI if visible
-  eventSource.on(event_types.CHAT_CHANGED, () => {
+  // 3) Chat or active persona changes may change AUTO-rule matches; refresh UI if visible
+  const onContextChanged = () => {
     setTimeout(() => {
       tryInitUI();
       refreshAdvancedUIIfVisible();
     }, 50);
-  });
+  };
+  eventSource.on(event_types.CHAT_CHANGED, onContextChanged);
+  if (event_types.PERSONA_CHANGED) {
+    eventSource.on(event_types.PERSONA_CHANGED, onContextChanged);
+  }
 
   // 4) Best-effort immediate init if DOM already ready
   if (

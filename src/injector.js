@@ -12,6 +12,7 @@ import {
   getOrCreatePersonaDescriptor,
   user_avatar,
 } from "/scripts/personas.js";
+import { getPersonaDescriptorFor } from "./store/personaStore.js";
 
 const WRAPPER_PLACEHOLDER = "{{PROMPT}}";
 const DEFAULT_ADDITIONAL_JOINER_RAW = "\\n\\n";
@@ -131,20 +132,10 @@ function getItemPromptText(item) {
 }
 
 /**
- * Collect enabled Additional Description texts in the canonical order.
- * Titles/group names are UI-only and must NOT be included in the prompt.
- *
- * @param {any} descriptor
+ * Extract current chat/character matching context once for rule evaluation.
  * @param {any} ctx
- * @returns {string[]}
  */
-function collectEnabledAdditionalTexts(descriptor, ctx) {
-  const blocks = descriptor?.pme?.blocks;
-  if (!Array.isArray(blocks) || blocks.length === 0) return [];
-
-  /** @type {string[]} */
-  const out = [];
-
+function buildMatchContext(ctx) {
   const currentChatId = String(ctx?.chatId ?? "").trim();
   const currentChidRaw =
     ctx?.characterId ?? ctx?.this_chid ?? ctx?.chid ?? ctx?.character_id;
@@ -157,95 +148,174 @@ function collectEnabledAdditionalTexts(descriptor, ctx) {
   const currentCharacterDescription = String(
     currentCharacter?.description ?? ""
   );
+  return {
+    currentChatId,
+    currentChid,
+    currentCharacterAvatar,
+    currentCharacterDescription,
+  };
+}
 
-  function evalMatchRule(query) {
-    const q = String(query ?? "").trim();
-    if (!q) return false;
-    const hay = currentCharacterDescription;
-    if (!hay) return false;
+function evalMatchRuleWithContext(query, matchCtx) {
+  const q = String(query ?? "").trim();
+  if (!q) return false;
+  const hay = matchCtx.currentCharacterDescription;
+  if (!hay) return false;
 
-    // /pattern/flags
-    if (q.startsWith("/")) {
-      const lastSlash = q.lastIndexOf("/");
-      if (lastSlash > 0) {
-        const pattern = q.slice(1, lastSlash);
-        const flags = q.slice(lastSlash + 1);
-        try {
-          const re = new RegExp(pattern, flags);
-          return re.test(hay);
-        } catch (e) {
-          log(
-            "Invalid match regex; treating as no-match",
-            `{query=${JSON.stringify(q)}, err=${String(e?.message ?? e)}}`
-          );
-          return false;
-        }
+  // /pattern/flags
+  if (q.startsWith("/")) {
+    const lastSlash = q.lastIndexOf("/");
+    if (lastSlash > 0) {
+      const pattern = q.slice(1, lastSlash);
+      const flags = q.slice(lastSlash + 1);
+      try {
+        const re = new RegExp(pattern, flags);
+        return re.test(hay);
+      } catch (e) {
+        log(
+          "Invalid match regex; treating as no-match",
+          `{query=${JSON.stringify(q)}, err=${String(e?.message ?? e)}}`
+        );
+        return false;
       }
     }
-
-    // Plain text match (case-insensitive substring)
-    return hay.toLowerCase().includes(q.toLowerCase());
   }
 
-  function isConnectionsMatch(entity) {
-    const adv = entity?.adv;
-    const c = adv?.connections;
-    if (!c || c.enabled !== true) return false;
+  // Plain text match (case-insensitive substring)
+  return hay.toLowerCase().includes(q.toLowerCase());
+}
 
-    const chats = Array.isArray(c.chats) ? c.chats : [];
-    const chars = Array.isArray(c.characters) ? c.characters : [];
+function isConnectionsMatchWithContext(entity, matchCtx) {
+  const adv = entity?.adv;
+  const c = adv?.connections;
+  if (!c || c.enabled !== true) return false;
 
-    const chatOk = currentChatId ? chats.includes(currentChatId) : false;
-    const charOk = currentCharacterAvatar
-      ? chars.includes(currentCharacterAvatar) ||
-        chars.includes(String(currentChid))
-      : false;
-    return chatOk || charOk;
+  const chats = Array.isArray(c.chats) ? c.chats : [];
+  const chars = Array.isArray(c.characters) ? c.characters : [];
+
+  const chatOk = matchCtx.currentChatId
+    ? chats.includes(matchCtx.currentChatId)
+    : false;
+  const charOk = matchCtx.currentCharacterAvatar
+    ? chars.includes(matchCtx.currentCharacterAvatar) ||
+      chars.includes(String(matchCtx.currentChid))
+    : false;
+  return chatOk || charOk;
+}
+
+function isMatchMatchWithContext(entity, matchCtx) {
+  const adv = entity?.adv;
+  const m = adv?.match;
+  if (!m || m.enabled !== true) return false;
+  return evalMatchRuleWithContext(m.query, matchCtx);
+}
+
+function isAutoEnabled(entity) {
+  return !!(entity?.adv?.connections?.enabled || entity?.adv?.match?.enabled);
+}
+
+/**
+ * Evaluate whether an item or group is currently active in the given ST context.
+ * Shared by both prompt injection and UI live AUTO status badges.
+ *
+ * @param {any} entity
+ * @param {any} [ctx]
+ * @returns {{ mode: "auto" | "manual", active: boolean, matchedBy: ("connection" | "match")[] }}
+ */
+export function evaluateEntityStatus(entity, ctx = null) {
+  if (!entity || typeof entity !== "object") {
+    return { mode: "manual", active: false, matchedBy: [] };
   }
-
-  function isMatchMatch(entity) {
-    const adv = entity?.adv;
-    const m = adv?.match;
-    if (!m || m.enabled !== true) return false;
-    return evalMatchRule(m.query);
+  if (!isAutoEnabled(entity)) {
+    return {
+      mode: "manual",
+      active: entity.enabled !== false,
+      matchedBy: [],
+    };
   }
+  const matchCtx = buildMatchContext(ctx ?? getContext?.() ?? null);
+  /** @type {("connection" | "match")[]} */
+  const matchedBy = [];
+  if (isConnectionsMatchWithContext(entity, matchCtx))
+    matchedBy.push("connection");
+  if (isMatchMatchWithContext(entity, matchCtx)) matchedBy.push("match");
+  return {
+    mode: "auto",
+    active: matchedBy.length > 0,
+    matchedBy,
+  };
+}
 
-  function isAutoEnabled(entity) {
-    return !!(entity?.adv?.connections?.enabled || entity?.adv?.match?.enabled);
-  }
+/**
+ * Collect enabled Additional Description entries in the canonical order.
+ * Titles/group names are UI-only and must NOT be included in the prompt.
+ *
+ * @param {any} descriptor
+ * @param {any} ctx
+ * @returns {Array<{id: string, title: string, kind: "item"|"document", groupTitle: string|null, auto: boolean, text: string}>}
+ */
+function collectEnabledAdditionalEntries(descriptor, ctx) {
+  const blocks = descriptor?.pme?.blocks;
+  if (!Array.isArray(blocks) || blocks.length === 0) return [];
 
-  function isEntityActive(entity) {
-    if (!entity || typeof entity !== "object") return false;
-    if (isAutoEnabled(entity)) {
-      return isConnectionsMatch(entity) || isMatchMatch(entity);
-    }
-    return entity.enabled !== false;
-  }
+  /** @type {Array<{id: string, title: string, kind: "item"|"document", groupTitle: string|null, auto: boolean, text: string}>} */
+  const out = [];
 
   for (const b of blocks) {
     if (!b || typeof b !== "object") continue;
 
     if (b.type === "item") {
-      if (!isEntityActive(b)) continue;
+      const status = evaluateEntityStatus(b, ctx);
+      if (!status.active) continue;
       const text = getItemPromptText(b);
-      if (text !== null) out.push(text);
+      if (text !== null) {
+        out.push({
+          id: String(b.id ?? ""),
+          title: String(b.title ?? ""),
+          kind: b.kind === "document" ? "document" : "item",
+          groupTitle: null,
+          auto: status.mode === "auto",
+          text,
+        });
+      }
       continue;
     }
 
     if (b.type === "group") {
       // Group activation gates the entire subtree.
-      if (!isEntityActive(b)) continue;
+      const groupStatus = evaluateEntityStatus(b, ctx);
+      if (!groupStatus.active) continue;
       const items = Array.isArray(b.items) ? b.items : [];
       for (const it of items) {
         if (!it || typeof it !== "object") continue;
-        if (!isEntityActive(it)) continue;
+        const itemStatus = evaluateEntityStatus(it, ctx);
+        if (!itemStatus.active) continue;
         const text = getItemPromptText(it);
-        if (text !== null) out.push(text);
+        if (text !== null) {
+          out.push({
+            id: String(it.id ?? ""),
+            title: String(it.title ?? ""),
+            kind: it.kind === "document" ? "document" : "item",
+            groupTitle: String(b.title ?? "") || "Group",
+            auto: groupStatus.mode === "auto" || itemStatus.mode === "auto",
+            text,
+          });
+        }
       }
     }
   }
 
   return out;
+}
+
+/**
+ * Collect enabled Additional Description texts in the canonical order.
+ * @param {any} descriptor
+ * @param {any} ctx
+ * @returns {string[]}
+ */
+function collectEnabledAdditionalTexts(descriptor, ctx) {
+  return collectEnabledAdditionalEntries(descriptor, ctx).map((e) => e.text);
 }
 
 /**
@@ -274,18 +344,25 @@ function getHostAppendedText(descriptor) {
  * - Additional Descriptions are appended in order, only enabled ones.
  *
  * @param {any} descriptor
+ * @param {{ isCurrentPersona?: boolean }} [opts]
  */
-function buildFinalPersona(descriptor) {
+function buildFinalPersona(descriptor, { isCurrentPersona = true } = {}) {
   const linked = isLinkedToNative(descriptor);
   const settings = getPmeSettingsSnapshot(descriptor);
   const joiner = parseEscapes(
     settings.additionalJoiner || DEFAULT_ADDITIONAL_JOINER_RAW
   );
 
-  const hostAppended = linked ? "" : getHostAppendedText(descriptor);
+  const hostAppended = isCurrentPersona
+    ? getHostAppendedText(descriptor)
+    : "";
   const localBase = String(descriptor?.pme?.local?.description ?? "");
+  const nativeBase = String(descriptor?.description ?? "");
+
   const baseRaw = linked
-    ? String(power_user?.persona_description ?? "")
+    ? isCurrentPersona
+      ? String(power_user?.persona_description ?? "")
+      : nativeBase
     : hostAppended
       ? localBase.trim()
         ? `${localBase}\n\n${hostAppended}`
@@ -293,7 +370,8 @@ function buildFinalPersona(descriptor) {
       : localBase;
 
   const ctx = getContext?.() ?? null;
-  const additions = collectEnabledAdditionalTexts(descriptor, ctx);
+  const activeEntries = collectEnabledAdditionalEntries(descriptor, ctx);
+  const additions = activeEntries.map((e) => e.text);
   // Do NOT trim the combined text; only empty blocks are filtered out.
   const additionsText = additions.join(joiner);
 
@@ -323,7 +401,10 @@ function buildFinalPersona(descriptor) {
   // Position/depth/role are only overridden when using the unlinked local payload.
   const finalPosition = linked
     ? Number(
-        power_user?.persona_description_position ??
+        (isCurrentPersona
+          ? power_user?.persona_description_position
+          : descriptor?.position) ??
+          descriptor?.position ??
           persona_description_positions.IN_PROMPT
       )
     : Number(
@@ -332,15 +413,31 @@ function buildFinalPersona(descriptor) {
       );
 
   const finalDepth = linked
-    ? Number(power_user?.persona_description_depth ?? 2)
+    ? Number(
+        (isCurrentPersona
+          ? power_user?.persona_description_depth
+          : descriptor?.depth) ??
+          descriptor?.depth ??
+          2
+      )
     : Number(descriptor?.pme?.local?.depth ?? 2);
 
   const finalRole = linked
-    ? Number(power_user?.persona_description_role ?? 0)
+    ? Number(
+        (isCurrentPersona
+          ? power_user?.persona_description_role
+          : descriptor?.role) ??
+          descriptor?.role ??
+          0
+      )
     : Number(descriptor?.pme?.local?.role ?? 0);
 
   return {
     linked,
+    baseText: linked ? nativeBase : localBase,
+    hostAppendedText: hostAppended,
+    activeEntries,
+    wrapperEnabled: settings.wrapperEnabled,
     finalText: wrappedText,
     finalPosition,
     finalDepth,
@@ -350,12 +447,14 @@ function buildFinalPersona(descriptor) {
 }
 
 /**
- * Text PME would currently append for the active persona (Additional Descriptions and
+ * Text PME would currently append for the given persona (Additional Descriptions and
  * documents that are active in the current chat), joined like in the prompt.
  * Used by the UI to show the per-prompt token cost.
+ *
+ * @param {string|null} [avatarId]
  */
-export function getActiveAdditionsText() {
-  const descriptor = getOrCreatePersonaDescriptor();
+export function getActiveAdditionsText(avatarId = null) {
+  const descriptor = getPersonaDescriptorFor(avatarId);
   const joiner = parseEscapes(
     getPmeSettingsSnapshot(descriptor).additionalJoiner ||
       DEFAULT_ADDITIONAL_JOINER_RAW
@@ -363,6 +462,25 @@ export function getActiveAdditionsText() {
   return collectEnabledAdditionalTexts(descriptor, getContext?.() ?? null).join(
     joiner
   );
+}
+
+/**
+ * Full assembled prompt preview for the given persona (or active persona if omitted).
+ * Used by the UI's Final Prompt Preview modal.
+ *
+ * @param {string|null} [avatarId]
+ */
+export function getFinalPersonaPreview(avatarId = null) {
+  const id = String(avatarId ?? "").trim();
+  const isCurrentPersona = !id || id === String(user_avatar ?? "").trim();
+  const descriptor = getPersonaDescriptorFor(avatarId);
+  const built = buildFinalPersona(descriptor, { isCurrentPersona });
+  return {
+    ...built,
+    avatarId: id || String(user_avatar ?? ""),
+    isCurrentPersona,
+    extensionEnabled: isExtensionEnabled(),
+  };
 }
 
 function snapshotPowerUser() {

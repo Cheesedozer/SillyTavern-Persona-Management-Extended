@@ -7,8 +7,13 @@ import {
   setAdvancedModeEnabled,
 } from "../core/mode.js";
 import { log, warn } from "../core/log.js";
-import { isSillyBunny } from "../core/host.js";
+import { isSillyBunny, isSillyBunnyEditorMounted } from "../core/host.js";
 import { createAdvancedApp } from "./advancedApp.js";
+import {
+  destroySillyBunnyIntegration,
+  ensureSillyBunnyIntegration,
+  refreshSillyBunnyIntegration,
+} from "./sillyBunnyIntegration.js";
 
 function getPersonaManagementRoot() {
   return document.getElementById("PersonaManagement");
@@ -137,9 +142,35 @@ function getOrCreateApp(root) {
   return app;
 }
 
+function teardownLegacyAdvancedApp(container) {
+  if (app) {
+    try {
+      app.destroy();
+    } finally {
+      app = null;
+    }
+  }
+  applyPersonaManagementTitle(container, false);
+  container.classList.remove("pme-advanced");
+  const defaultBlock = getDefaultBlock();
+  defaultBlock?.classList.remove("displayNone");
+  const root = document.getElementById(PME.dom.rootId);
+  root?.classList.add("displayNone");
+}
+
 export function applyMode() {
   const container = getPersonaManagementRoot();
   if (!container) return;
+
+  // SillyBunny v2 (staging) mounts its own split-pane editor inside #PersonaManagement
+  // and hides all sibling children via CSS. Embed natively inside its detail pane instead.
+  if (isSillyBunnyEditorMounted()) {
+    teardownLegacyAdvancedApp(container);
+    ensureSillyBunnyIntegration();
+    return;
+  }
+
+  destroySillyBunnyIntegration();
 
   const advancedEnabled = getAdvancedModeEnabled();
   applyPersonaManagementTitle(container, advancedEnabled);
@@ -188,10 +219,14 @@ export function ensurePersonaManagementUI() {
     return false;
   }
 
-  // Track drawer open/close so auto-scroll happens only on open.
-  // This also fixes the case when the drawer is closed and reopened without our code running in-between.
+  // Track drawer open/close AND SillyBunny v2 lazy editor mounting on #PersonaManagement.
   if (!personaDrawerObserver) {
     personaDrawerObserver = new MutationObserver(() => {
+      if (isSillyBunnyEditorMounted()) {
+        applyMode();
+        return;
+      }
+
       const drawerOpen = !container.classList.contains("closedDrawer");
       const openedNow = drawerOpen && !wasPersonaDrawerOpen;
       wasPersonaDrawerOpen = drawerOpen;
@@ -206,7 +241,13 @@ export function ensurePersonaManagementUI() {
     personaDrawerObserver.observe(container, {
       attributes: true,
       attributeFilter: ["class"],
+      childList: true,
     });
+  }
+
+  if (isSillyBunnyEditorMounted()) {
+    applyMode();
+    return true;
   }
 
   ensureAdvancedToggle();
@@ -217,6 +258,7 @@ export function ensurePersonaManagementUI() {
     const nativeList = document.getElementById("user_avatar_block");
     if (nativeList) {
       nativePersonaListObserver = new MutationObserver(() => {
+        if (isSillyBunnyEditorMounted()) return;
         if (!getAdvancedModeEnabled()) return;
         const root = document.getElementById(PME.dom.rootId);
         if (!(root instanceof HTMLElement)) return;
@@ -236,6 +278,11 @@ export function ensurePersonaManagementUI() {
 }
 
 export function refreshAdvancedUIIfVisible() {
+  if (isSillyBunnyEditorMounted()) {
+    refreshSillyBunnyIntegration();
+    return;
+  }
+
   const root = document.getElementById(PME.dom.rootId);
   if (!root) return;
   if (root.classList.contains("displayNone")) return;

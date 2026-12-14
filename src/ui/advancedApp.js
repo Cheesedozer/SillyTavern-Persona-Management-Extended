@@ -36,7 +36,9 @@ export function createAdvancedApp(rootEl) {
 
   const linksCard = createPersonaLinksGlobalSettingsCard();
   const additionalCard = createAdditionalDescriptionsCard();
-  const settingsCard = createSettingsCard();
+  const settingsCard = createSettingsCard({
+    onChanged: () => additionalCard.refreshTokensOnly?.(),
+  });
 
   const personaList = createPersonaList({
     getPowerUser: () => power_user,
@@ -108,6 +110,8 @@ export function createAdvancedApp(rootEl) {
         personaList.destroy?.();
         linksCard.destroy?.();
         currentPersonaPanel.destroy?.();
+        additionalCard.destroy?.();
+        settingsCard.destroy?.();
       } finally {
         restoreNativePersonaLinksBlocks();
         rootEl.innerHTML = "";
