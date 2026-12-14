@@ -212,6 +212,19 @@ export function ensureSillyBunnyIntegration() {
     });
     observedEditorRoot = editorRoot;
     log("Attached SillyBunny v2 persona detail integration");
+    scheduleSync();
+    return true;
+  }
+
+  const entryBody = editorRoot.querySelector(".sb-persona-entry-body");
+  const avatarId = getSillyBunnySelectedAvatarId();
+  if (
+    mounted &&
+    mounted.entryBody === entryBody &&
+    mounted.avatarId === avatarId &&
+    mounted.mountNode.isConnected
+  ) {
+    return true;
   }
 
   scheduleSync();

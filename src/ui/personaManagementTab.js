@@ -133,6 +133,7 @@ function ensureAdvancedToggle() {
 
 let nativePersonaListObserver = /** @type {MutationObserver|null} */ (null);
 let wasPersonaDrawerOpen = false;
+let wasSillyBunnyEditorMounted = false;
 let personaDrawerObserver = /** @type {MutationObserver|null} */ (null);
 let app = /** @type {ReturnType<typeof createAdvancedApp>|null} */ (null);
 
@@ -140,6 +141,23 @@ function getOrCreateApp(root) {
   if (app) return app;
   app = createAdvancedApp(root);
   return app;
+}
+
+/**
+ * Toggle a class only when its presence actually changes.
+ * Per the DOM spec, `classList.remove()` / `add()` unconditionally rewrite the
+ * `class` attribute and queue a MutationRecord even when it is a no-op, which
+ * would otherwise re-trigger `personaDrawerObserver` in an infinite microtask loop.
+ *
+ * @param {Element|null|undefined} el
+ * @param {string} cls
+ * @param {boolean} force
+ */
+function setClassIfChanged(el, cls, force) {
+  if (!el) return;
+  const has = el.classList.contains(cls);
+  if (force && !has) el.classList.add(cls);
+  else if (!force && has) el.classList.remove(cls);
 }
 
 function teardownLegacyAdvancedApp(container) {
@@ -151,11 +169,9 @@ function teardownLegacyAdvancedApp(container) {
     }
   }
   applyPersonaManagementTitle(container, false);
-  container.classList.remove("pme-advanced");
-  const defaultBlock = getDefaultBlock();
-  defaultBlock?.classList.remove("displayNone");
-  const root = document.getElementById(PME.dom.rootId);
-  root?.classList.add("displayNone");
+  setClassIfChanged(container, "pme-advanced", false);
+  setClassIfChanged(getDefaultBlock(), "displayNone", false);
+  setClassIfChanged(document.getElementById(PME.dom.rootId), "displayNone", true);
 }
 
 export function applyMode() {
@@ -165,11 +181,13 @@ export function applyMode() {
   // SillyBunny v2 (staging) mounts its own split-pane editor inside #PersonaManagement
   // and hides all sibling children via CSS. Embed natively inside its detail pane instead.
   if (isSillyBunnyEditorMounted()) {
+    wasSillyBunnyEditorMounted = true;
     teardownLegacyAdvancedApp(container);
     ensureSillyBunnyIntegration();
     return;
   }
 
+  wasSillyBunnyEditorMounted = false;
   destroySillyBunnyIntegration();
 
   const advancedEnabled = getAdvancedModeEnabled();
@@ -180,18 +198,15 @@ export function applyMode() {
   const openingDrawerNow = drawerOpen && !wasPersonaDrawerOpen;
   wasPersonaDrawerOpen = drawerOpen;
 
-  const defaultBlock = getDefaultBlock();
-  if (defaultBlock) {
-    defaultBlock.classList.toggle("displayNone", advancedEnabled);
-  }
+  setClassIfChanged(getDefaultBlock(), "displayNone", advancedEnabled);
 
   // Host hooks for CSS: hide host-only chrome in Advanced mode, adopt SillyBunny card styling.
-  container.classList.toggle("pme-advanced", advancedEnabled);
+  setClassIfChanged(container, "pme-advanced", advancedEnabled);
 
   const root = getOrCreateAdvancedRoot(container);
-  root.classList.toggle("pme-host-sillybunny", isSillyBunny());
+  setClassIfChanged(root, "pme-host-sillybunny", isSillyBunny());
   const wasVisible = !root.classList.contains("displayNone");
-  root.classList.toggle("displayNone", !advancedEnabled);
+  setClassIfChanged(root, "displayNone", !advancedEnabled);
 
   if (advancedEnabled) {
     const autoScroll = !wasVisible || openingDrawerNow;
@@ -222,7 +237,17 @@ export function ensurePersonaManagementUI() {
   // Track drawer open/close AND SillyBunny v2 lazy editor mounting on #PersonaManagement.
   if (!personaDrawerObserver) {
     personaDrawerObserver = new MutationObserver(() => {
-      if (isSillyBunnyEditorMounted()) {
+      const sbMounted = isSillyBunnyEditorMounted();
+      if (sbMounted) {
+        if (!wasSillyBunnyEditorMounted) {
+          applyMode();
+        } else {
+          ensureSillyBunnyIntegration();
+        }
+        return;
+      }
+
+      if (wasSillyBunnyEditorMounted) {
         applyMode();
         return;
       }
